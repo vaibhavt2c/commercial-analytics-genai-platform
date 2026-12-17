@@ -2,7 +2,7 @@
 
 **Commercial Analytics & GenAI Platform (CAGIP)** is a local-first, educational demo for commercial-spend and accounts-payable analytics. It uses synthetic data only and is not affiliated with any commercial payments provider.
 
-> **Live Streamlit app:** `https://vaibhavt2c-commercial-analytics-genai-platform.streamlit.app/` *(deployment URL)*
+> **Live Streamlit app:** [Commercial Intelligence App](https://vaibhavt2c-commercial-analytics-genai-platform.streamlit.app)
 
 ## Project story (STAR)
 
