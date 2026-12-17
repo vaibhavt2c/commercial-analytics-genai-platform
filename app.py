@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 from datetime import date, timedelta
 from pathlib import Path
 
@@ -21,9 +22,13 @@ from cagip.db import (
     anomaly_reviews, audit_events, frame, get_engine, ingestion_runs, init_db, reports,
     row_count, suppliers, transactions, invoices, write_rows,
 )
-from cagip.ingestion import UploadValidationError, ingest_upload
+from cagip.ingestion import (
+    DATASETS, UploadValidationError, detect_dataset, ingest_dataframe, ingest_upload,
+    prepare_dataset_frame, read_upload_file, suggest_column_mapping,
+)
 from cagip.reports import build_report
-from cagip.settings import DEFAULT_ROLE, MAX_UPLOAD_MB
+from cagip.settings import DEFAULT_ROLE, MAX_UPLOAD_MB, SOURCE_DATABASE_URL
+from cagip.sources import SourceDatabaseError, SourceTable, list_source_tables, read_source_table
 from cagip.synthetic import seed_database
 
 st.set_page_config(
@@ -855,8 +860,101 @@ def copilot_page() -> None:
         st.caption("No document uploads or policy retrieval in this version. Unsupported requests receive a safe refusal.")
 
 
+def _source_database_url() -> str:
+    if SOURCE_DATABASE_URL:
+        return SOURCE_DATABASE_URL
+    try:
+        return str(st.secrets.get("CAGIP_SOURCE_DATABASE_URL", "")).strip()
+    except FileNotFoundError:
+        return ""
+
+
+def _render_brain_import(data: pd.DataFrame, source_name: str, source_key: str) -> None:
+    dataset_suggestion, dataset_scores = detect_dataset(data)
+    dataset_options = list(DATASETS)
+    default_index = dataset_options.index(dataset_suggestion) if dataset_suggestion else 0
+    if dataset_suggestion:
+        st.caption(
+            f"Brain Engine suggests **{dataset_suggestion}** "
+            f"({dataset_scores[dataset_suggestion]}% required-field match). Confirm or change it below."
+        )
+    else:
+        st.info("Brain Engine could not confidently identify a dataset type. Choose one to continue.")
+    dataset = st.selectbox(
+        "Dataset type",
+        dataset_options,
+        index=default_index,
+        key=f"brain-dataset-{source_key}",
+    )
+    suggestions = suggest_column_mapping(dataset, data)
+    mapping: dict[str, str | None] = {}
+    with st.expander("Review detected column mappings", expanded=True):
+        st.caption("Matches use column names, common aliases, data types, and sample values. Review each target before importing.")
+        fields = list(DATASETS[dataset].columns.keys())
+        columns = st.columns(2)
+        for index, field in enumerate(fields):
+            suggestion = suggestions[field]
+            options = [None, *data.columns]
+            suggested_source = suggestion["source"]
+            selected_index = options.index(suggested_source) if suggested_source in options else 0
+            selected = columns[index % 2].selectbox(
+                f"{field} · {suggestion['confidence']}% match"
+                if suggestion["source"] is not None
+                else f"{field} · no match",
+                options,
+                index=selected_index,
+                format_func=lambda source: "— Not mapped —" if source is None else str(source),
+                help=(
+                    f"Suggested from {suggested_source!r}: {suggestion['reason']}. "
+                    "This match score is a heuristic, not a probability."
+                    if suggested_source is not None
+                    else "No confident automatic match; select a source field if appropriate."
+                ),
+                key=f"brain-map-{source_key}-{dataset}-{field}",
+            )
+            mapping[field] = selected
+        high_confidence = sum(
+            suggestion["source"] is not None and suggestion["confidence"] >= 90
+            for suggestion in suggestions.values()
+        )
+        st.caption(f"{high_confidence} of {len(fields)} fields have high-confidence automatic matches.")
+
+    try:
+        prepared = prepare_dataset_frame(dataset, data, mapping)
+    except UploadValidationError as exc:
+        st.error(f"Mapping or validation issue: {exc}")
+        return
+
+    st.caption(f"Preview · {len(prepared):,} rows · showing up to 10")
+    st.dataframe(prepared.head(10), hide_index=True, width="stretch")
+    st.warning(f"Importing replaces the existing {dataset} dataset. Review the mapping and preview before continuing.")
+    if st.button("Confirm and import", type="primary", key=f"brain-import-{source_key}-{dataset}"):
+        try:
+            require_role_value(role, "upload")
+            result = ingest_dataframe(
+                dataset,
+                data,
+                source_name=source_name,
+                actor=f"demo.{role.lower()}",
+                role=role,
+                column_mapping=mapping,
+            )
+            mapped_count = sum(source is not None for source in result["column_mapping"].values())
+            st.success(
+                f"Loaded {result['rows_loaded']:,} {dataset} rows using "
+                f"{mapped_count} mapped columns."
+            )
+            st.session_state.pop("source_preview", None)
+            st.rerun()
+        except PermissionError:
+            st.error("Your selected demo role cannot import data. Choose Admin or Analyst.")
+        except UploadValidationError as exc:
+            audit("data.upload.failed", f"{dataset}: validation rejected ({str(exc)[:200]})")
+            st.error(str(exc))
+
+
 def quality_page() -> None:
-    header("Data quality & ingestion", "Validate what is loaded, inspect refresh history, and bring your own CSV or Excel extracts.")
+    header("Data quality & ingestion", "Validate what is loaded, inspect refresh history, and bring your own data.")
     quality = quality_summary()
     a, b, c, d = st.columns(4)
     a.metric("RECORDS PROCESSED", f"{quality['records_processed']:,}")
@@ -864,34 +962,93 @@ def quality_page() -> None:
     c.metric("DUPLICATE INVOICE ROWS", f"{quality['duplicate_invoice_rows']:,}")
     d.metric("QUALITY STATUS", quality["status"])
     st.caption(f"Latest transaction / invoice date in loaded dataset: {quality['last_refresh']}. This is not a live source refresh timestamp.")
-    t1, t2 = st.tabs(["Upload a dataset", "Dataset status & history"])
+    t1, t2, t3 = st.tabs(["Upload a dataset", "Connect a database", "Dataset status & history"])
     with t1:
-        st.markdown("**Supported datasets:** suppliers, transactions, invoices. A successful upload replaces that local table; export or back up your SQLite file first if you need to retain the seeded example.")
-        st.caption(f"CSV or XLSX · maximum {MAX_UPLOAD_MB} MB · up to 100,000 rows. Required headers are shown in the sample templates.")
-        dataset = st.selectbox("Dataset type", ["transactions", "invoices", "suppliers"])
+        st.markdown("**Supported datasets:** suppliers, transactions, invoices. Importing replaces that local table.")
+        st.caption(f"CSV or XLSX · maximum {MAX_UPLOAD_MB} MB · up to 100,000 rows.")
+        template_dataset = st.selectbox(
+            "Template dataset",
+            ["transactions", "invoices", "suppliers"],
+            key="template_dataset",
+        )
         templates = {
             "transactions": "transaction_id,transaction_date,supplier_id,department,category,amount,currency,transaction_status\nTX-1,2026-01-05,SUP-0001,Finance,Technology,420.50,USD,Posted\n",
             "invoices": "invoice_id,invoice_number,supplier_id,department,invoice_date,due_date,invoice_amount,invoice_status\nINV-1,AC-100001,SUP-0001,Finance,2026-01-05,2026-02-04,420.50,Open\n",
             "suppliers": "supplier_id,supplier_name,supplier_category,country,supplier_status\nSUP-0001,Northstar Systems,Technology,United States,Active\n",
         }
-        st.download_button("Download CSV template", templates[dataset], file_name=f"{dataset}_template.csv", mime="text/csv")
-        uploaded = st.file_uploader("Choose file", type=["csv", "xlsx"], key="upload_data")
+        st.download_button(
+            "Download CSV template",
+            templates[template_dataset],
+            file_name=f"{template_dataset}_template.csv",
+            mime="text/csv",
+        )
+        uploaded = st.file_uploader("Choose CSV or Excel file", type=["csv", "xlsx"], key="upload_data")
         if uploaded is not None:
+            content = uploaded.getvalue()
             st.caption(f"{uploaded.name} · {uploaded.size:,} bytes")
-            if st.button("Validate & load", type="primary"):
-                try:
-                    require_role_value(role, "upload")
-                    result = ingest_upload(dataset, uploaded.name, uploaded.getvalue(), actor=f"demo.{role.lower()}", role=role)
-                    st.success(f"Loaded {result['rows_loaded']:,} {dataset} rows. Quality checks now reflect your uploaded data.")
-                    st.rerun()
-                except PermissionError:
-                    st.error("Your selected demo role cannot upload data. Choose Admin or Analyst.")
-                except UploadValidationError as exc:
-                    audit("data.upload.failed", f"{dataset}: validation rejected ({str(exc)[:200]})")
-                    st.error(str(exc))
+            try:
+                data = read_upload_file(uploaded.name, content)
+            except UploadValidationError as exc:
+                st.error(str(exc))
+            else:
+                source_key = hashlib.sha256(content).hexdigest()[:12]
+                _render_brain_import(data, uploaded.name, source_key)
         if role not in {"Admin", "Analyst"}:
-            st.info("Manager role is view-only and cannot upload.")
+            st.info("Manager role is view-only and cannot import data.")
     with t2:
+        st.markdown("Set `CAGIP_SOURCE_DATABASE_URL` in your local `.env` or Streamlit secrets to connect a source.")
+        st.caption(
+            "The connector reads table/view data only (up to 100,000 rows, 25 MB estimated, and 200 columns). "
+            "Use a read-only database account; imports replace the selected local dataset."
+        )
+        if role not in {"Admin", "Analyst"}:
+            st.session_state.pop("source_preview", None)
+            st.session_state.pop("source_tables", None)
+            st.info("Manager role is view-only and cannot inspect or import source database data.")
+        else:
+            source_url = _source_database_url()
+            if not source_url:
+                st.session_state.pop("source_preview", None)
+                st.session_state.pop("source_tables", None)
+                st.info("No source database is configured. Add `CAGIP_SOURCE_DATABASE_URL` and rerun the app.")
+            elif st.button("Connect & inspect tables", key="source-connect"):
+                st.session_state.pop("source_preview", None)
+                try:
+                    tables = list_source_tables(source_url)
+                    st.session_state["source_tables"] = tables
+                    if tables:
+                        st.success(f"Found {len(tables)} readable tables or views.")
+                    else:
+                        st.info("The connected source has no readable tables or views.")
+                except SourceDatabaseError as exc:
+                    st.session_state["source_tables"] = []
+                    st.error(str(exc))
+            source_tables = st.session_state.get("source_tables", [])
+            if source_tables:
+                selected_source = st.selectbox(
+                    "Source table or view",
+                    source_tables,
+                    format_func=lambda source: f"{source.label} ({source.kind})",
+                    key="source-table",
+                )
+                if st.button("Read source preview", key="source-preview"):
+                    try:
+                        source_data = read_source_table(source_url, selected_source)
+                        st.session_state["source_preview"] = (selected_source, source_data)
+                    except SourceDatabaseError as exc:
+                        st.session_state.pop("source_preview", None)
+                        st.error(str(exc))
+                preview = st.session_state.get("source_preview")
+                if preview and preview[0] == selected_source:
+                    source_data = preview[1]
+                    source_key = hashlib.sha256(selected_source.label.encode()).hexdigest()[:12]
+                    st.caption(f"Read-only source sample · {len(source_data):,} rows")
+                    _render_brain_import(
+                        source_data,
+                        f"database {selected_source.label}",
+                        source_key,
+                    )
+    with t3:
         st.subheader("Loaded datasets")
         status = pd.DataFrame([
             {"Dataset": "Suppliers", "Rows": row_count(suppliers), "Role": "Supplier reference"},
@@ -901,7 +1058,7 @@ def quality_page() -> None:
         st.dataframe(status, hide_index=True, width="stretch")
         history = frame(ingestion_runs)
         if history.empty:
-            st.info("No file ingestions recorded yet. Initial synthetic seed is not recorded as an upload.")
+            st.info("No file or database ingestions recorded yet. Initial synthetic seed is not recorded as an import.")
         else:
             st.subheader("Ingestion history")
             st.dataframe(history.sort_values("created_at", ascending=False).head(50), hide_index=True, width="stretch")

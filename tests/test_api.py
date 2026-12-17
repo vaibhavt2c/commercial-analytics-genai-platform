@@ -57,12 +57,13 @@ def test_valid_upload_replaces_only_the_selected_dataset(local_database):
             data={"dataset": "transactions"},
             files={"file": (
                 "transactions.csv",
-                b"transaction_id,transaction_date,supplier_id,department,category,amount,currency,transaction_status\nTX-IMPORT,2026-01-05,SUP-0001,Finance,Technology,450.25,USD,Posted\n",
+                b"Txn ID,Transaction Date,Vendor ID,Business Unit,Spend Category,Spend Amount,Currency Code,Payment Status\nTX-IMPORT,2026-01-05,SUP-0001,Finance,Technology,450.25,USD,Posted\n",
                 "text/csv",
             )},
         )
         assert response.status_code == 200, response.text
         assert response.json()["rows_loaded"] == 1
+        assert response.json()["column_mapping"]["amount"] == "Spend Amount"
         status = client.get("/api/v1/data/status").json()["datasets"]
         assert status == {"suppliers": 90, "transactions": 1, "invoices": 2400}
 
